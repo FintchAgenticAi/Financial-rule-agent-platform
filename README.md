@@ -234,7 +234,10 @@ duplicate delivery. If Redis is temporarily unavailable, the row remains
 pending and the independent recovery dispatcher retries it; HTTP 202 means
 durably accepted, not that LangGraph processing has started. `/ready` reports
 database, Redis, and recovery availability. No DPM callback is sent in this
-phase.
+phase. Phase 6.2 adds a SQLite outbox row atomically with successful job
+completion, but does not send callbacks; delivery and retry handling are not
+implemented yet. Existing completed jobs are not retroactively added to the
+outbox.
 
 States exposed by the status endpoint are:
 

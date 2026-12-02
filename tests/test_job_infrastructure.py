@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sqlite3
 import tempfile
@@ -9,7 +10,13 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from src.api import create_app
-from src.jobs.database import JobDatabaseError, JobIdConflict, JobStore
+from src.jobs.database import (
+    JobAlreadyCompleted,
+    JobDatabaseError,
+    JobIdConflict,
+    JobRecordNotFound,
+    JobStore,
+)
 from src.jobs.queue import QueueUnavailable
 from src.jobs.submission import DurableJobSubmitter
 
@@ -224,8 +231,41 @@ class JobInfrastructureTests(unittest.TestCase):
                 migrated_store.status_payload("legacy-req")["batch_id"],
                 "batch-legacy",
             )
+            with self.assertRaises(JobAlreadyCompleted):
+                migrated_store.complete_with_callback(
+                    "legacy-req",
+                    "worker-a",
+                    self.successful_result(),
+                )
+            with self.assertRaises(JobRecordNotFound):
+                migrated_store.get_callback_event("legacy-req")
         finally:
             migrated_store.close()
+
+    @staticmethod
+    def successful_result() -> dict:
+        return {
+            "transformation_json_key": (
+                "rule-results/dataset-001/req-001/"
+                "selected_transformation_rules.json"
+            ),
+            "validation_json_key": (
+                "rule-results/dataset-001/req-001/"
+                "selected_validation_rules.json"
+            ),
+            "deduplication_json_key": (
+                "rule-results/dataset-001/req-001/"
+                "selected_deduplication_rules.json"
+            ),
+        }
+
+    def start_processing(self, request_id: str = "req-001") -> str:
+        self.store.submit({**PAYLOAD, "request_id": request_id})
+        owner_id = "worker-a"
+        self.assertTrue(
+            self.store.acquire_processing(request_id, owner_id, 60)
+        )
+        return owner_id
 
     def test_recovery_setting_wires_durable_submitter(self) -> None:
         with patch.dict(
@@ -288,9 +328,18 @@ class JobInfrastructureTests(unittest.TestCase):
 
         async def fake_process(**kwargs):
             return {
-                "transformation_json_key": "rule-results/dataset-001/req-001/transformation.json",
-                "validation_json_key": "rule-results/dataset-001/req-001/validation.json",
-                "deduplication_json_key": "rule-results/dataset-001/req-001/deduplication.json",
+                "transformation_json_key": (
+                    "rule-results/dataset-001/req-001/"
+                    "selected_transformation_rules.json"
+                ),
+                "validation_json_key": (
+                    "rule-results/dataset-001/req-001/"
+                    "selected_validation_rules.json"
+                ),
+                "deduplication_json_key": (
+                    "rule-results/dataset-001/req-001/"
+                    "selected_deduplication_rules.json"
+                ),
             }
 
         with patch(
@@ -305,8 +354,110 @@ class JobInfrastructureTests(unittest.TestCase):
         record = self.store.get("req-001")
         self.assertEqual(
             record["transformation_json_key"],
-            "rule-results/dataset-001/req-001/transformation.json",
+            "rule-results/dataset-001/req-001/"
+            "selected_transformation_rules.json",
         )
+        callback_event = self.store.get_callback_event("req-001")
+        self.assertEqual(callback_event["destination_url"], CALLBACK_URL)
+        self.assertEqual(callback_event["status"], "pending")
+        self.assertEqual(callback_event["attempt_count"], 0)
+        self.assertEqual(
+            json.loads(callback_event["payload_json"]),
+            {
+                "request_id": "req-001",
+                "batch_id": 24,
+                "dataset_id": "dataset-001",
+                "selected_rules": {
+                    "transformation": (
+                        "rule-results/dataset-001/req-001/"
+                        "selected_transformation_rules.json"
+                    ),
+                    "validation": (
+                        "rule-results/dataset-001/req-001/"
+                        "selected_validation_rules.json"
+                    ),
+                    "deduplication": (
+                        "rule-results/dataset-001/req-001/"
+                        "selected_deduplication_rules.json"
+                    ),
+                },
+            },
+        )
+
+    def test_completion_and_outbox_insert_roll_back_together(self) -> None:
+        owner_id = self.start_processing()
+        self.store._connect().execute(
+            """
+            CREATE TRIGGER reject_callback_outbox_insert
+            BEFORE INSERT ON rule_selection_callback_outbox
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated outbox insert failure');
+            END
+            """
+        )
+        self.store._connect().commit()
+
+        with self.assertRaises(JobDatabaseError):
+            self.store.complete_with_callback(
+                "req-001",
+                owner_id,
+                self.successful_result(),
+            )
+
+        job = self.store.get("req-001")
+        self.assertEqual(job["status"], "processing")
+        self.assertIsNone(job["transformation_json_key"])
+        with self.assertRaises(JobRecordNotFound):
+            self.store.get_callback_event("req-001")
+
+    def test_duplicate_completion_is_idempotent(self) -> None:
+        owner_id = self.start_processing()
+        result = self.successful_result()
+
+        first = self.store.complete_with_callback("req-001", owner_id, result)
+        second = self.store.complete_with_callback("req-001", owner_id, result)
+        count = self.store._connect().execute(
+            "SELECT COUNT(*) FROM rule_selection_callback_outbox"
+        ).fetchone()[0]
+
+        self.assertEqual(first["request_id"], second["request_id"])
+        self.assertEqual(first["payload_json"], second["payload_json"])
+        self.assertEqual(count, 1)
+
+    def test_outbox_persists_across_job_store_restart(self) -> None:
+        owner_id = self.start_processing()
+        self.store.complete_with_callback(
+            "req-001",
+            owner_id,
+            self.successful_result(),
+        )
+        database_path = self.store.database_path
+        self.store.close()
+
+        restarted_store = JobStore(database_path)
+        try:
+            event = restarted_store.get_callback_event("req-001")
+            self.assertEqual(event["status"], "pending")
+            self.assertEqual(
+                json.loads(event["payload_json"])["batch_id"],
+                24,
+            )
+        finally:
+            restarted_store.close()
+
+    def test_missing_output_key_does_not_complete_or_enqueue(self) -> None:
+        owner_id = self.start_processing()
+        result = self.successful_result()
+        del result["validation_json_key"]
+
+        with self.assertRaises(JobDatabaseError):
+            self.store.complete_with_callback("req-001", owner_id, result)
+
+        job = self.store.get("req-001")
+        self.assertEqual(job["status"], "processing")
+        self.assertIsNone(job["transformation_json_key"])
+        with self.assertRaises(JobRecordNotFound):
+            self.store.get_callback_event("req-001")
 
     def test_worker_failure_is_sanitized_and_bounded(self) -> None:
         submitter = DurableJobSubmitter(self.store, FakeQueue())

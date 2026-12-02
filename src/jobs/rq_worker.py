@@ -35,7 +35,7 @@ def process_request(request_id: str) -> dict:
                 csv_object_key=record["csv_object_key"],
             )
         )
-        store.mark_completed(request_id, owner_id, result)
+        store.complete_with_callback(request_id, owner_id, result)
         status = store.status_payload(request_id)
         store.close()
         return status

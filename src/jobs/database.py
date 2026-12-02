@@ -29,6 +29,14 @@ class JobIdConflict(JobDatabaseError):
     pass
 
 
+class JobAlreadyCompleted(JobDatabaseError):
+    pass
+
+
+class JobCompletionConflict(JobDatabaseError):
+    pass
+
+
 class JobStore:
     def __init__(self, database_path: str | None = None) -> None:
         self.database_path = database_path or os.environ.get(
@@ -111,6 +119,39 @@ class JobStore:
                 connection.execute(
                     "ALTER TABLE rule_selection_jobs ADD COLUMN batch_id_json TEXT"
                 )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rule_selection_callback_outbox (
+                    request_id TEXT PRIMARY KEY,
+                    destination_url TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN (
+                            'pending',
+                            'in_flight',
+                            'retry_wait',
+                            'delivered',
+                            'terminal_failure'
+                        )
+                    ),
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT,
+                    lease_owner TEXT,
+                    lease_expires_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    delivered_at TEXT,
+                    last_error TEXT
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS
+                    idx_rule_selection_callback_outbox_due
+                ON rule_selection_callback_outbox (status, next_attempt_at)
+                """
+            )
             connection.commit()
         except sqlite3.Error as error:
             raise JobDatabaseError("Job database is unavailable.") from error
@@ -301,40 +342,141 @@ class JobStore:
         self._connect().commit()
         return cursor.rowcount == 1
 
-    def mark_completed(
+    def complete_with_callback(
         self,
         request_id: str,
         owner_id: str,
         result: dict[str, Any],
-    ) -> None:
-        cursor = self._connect().execute(
-            """
-            UPDATE rule_selection_jobs
-            SET status = 'completed',
-                owner_id = NULL,
-                lease_expires_at = NULL,
-                completed_at = ?,
-                failed_at = NULL,
-                error_message = NULL,
-                transformation_json_key = ?,
-                validation_json_key = ?,
-                deduplication_json_key = ?,
-                updated_at = ?
-            WHERE request_id = ? AND status = 'processing' AND owner_id = ?
-            """,
-            (
-                utc_now(),
-                result["transformation_json_key"],
-                result["validation_json_key"],
-                result["deduplication_json_key"],
-                utc_now(),
-                request_id,
-                owner_id,
-            ),
-        )
-        self._connect().commit()
-        if cursor.rowcount == 0:
-            raise JobDatabaseError("Execution ownership is no longer valid.")
+    ) -> dict[str, Any]:
+        output_keys = {
+            "transformation": result.get("transformation_json_key"),
+            "validation": result.get("validation_json_key"),
+            "deduplication": result.get("deduplication_json_key"),
+        }
+        for category, object_key in output_keys.items():
+            if not isinstance(object_key, str) or not object_key.strip():
+                raise JobDatabaseError(
+                    f"Missing valid {category} R2 object key."
+                )
+
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM rule_selection_jobs WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if row is None:
+                raise JobRecordNotFound(request_id)
+            job = dict(row)
+
+            existing = connection.execute(
+                """
+                SELECT * FROM rule_selection_callback_outbox
+                WHERE request_id = ?
+                """,
+                (request_id,),
+            ).fetchone()
+            if existing is None and job["status"] == "completed":
+                raise JobAlreadyCompleted(
+                    "Job was completed before callback outbox support; "
+                    "no callback event was created."
+                )
+
+            batch_id = self._decode_batch_id(job)
+            if isinstance(batch_id, bool) or not isinstance(batch_id, int):
+                raise JobDatabaseError(
+                    "Cannot create a callback for a job with a non-numeric "
+                    "historical batch ID."
+                )
+            destination_url = job["callback_url"]
+            if not isinstance(destination_url, str) or not destination_url.strip():
+                raise JobDatabaseError(
+                    "Cannot create a callback without a destination URL."
+                )
+
+            payload = {
+                "request_id": job["request_id"],
+                "batch_id": batch_id,
+                "dataset_id": job["dataset_id"],
+                "selected_rules": output_keys,
+            }
+            payload_json = json.dumps(
+                payload,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+
+            if existing is not None:
+                if (
+                    job["status"] != "completed"
+                    or existing["destination_url"] != destination_url
+                    or existing["payload_json"] != payload_json
+                ):
+                    raise JobCompletionConflict(
+                        "A different callback event already exists for this job."
+                    )
+                connection.commit()
+                return dict(existing)
+
+            if job["status"] != "processing" or job["owner_id"] != owner_id:
+                raise JobDatabaseError("Execution ownership is no longer valid.")
+
+            now = utc_now()
+            cursor = connection.execute(
+                """
+                UPDATE rule_selection_jobs
+                SET status = 'completed',
+                    owner_id = NULL,
+                    lease_expires_at = NULL,
+                    completed_at = ?,
+                    failed_at = NULL,
+                    error_message = NULL,
+                    transformation_json_key = ?,
+                    validation_json_key = ?,
+                    deduplication_json_key = ?,
+                    updated_at = ?
+                WHERE request_id = ? AND status = 'processing' AND owner_id = ?
+                """,
+                (
+                    now,
+                    output_keys["transformation"],
+                    output_keys["validation"],
+                    output_keys["deduplication"],
+                    now,
+                    request_id,
+                    owner_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise JobDatabaseError("Execution ownership is no longer valid.")
+
+            connection.execute(
+                """
+                INSERT INTO rule_selection_callback_outbox (
+                    request_id, destination_url, payload_json, status,
+                    attempt_count, created_at, updated_at
+                ) VALUES (?, ?, ?, 'pending', 0, ?, ?)
+                """,
+                (request_id, destination_url, payload_json, now, now),
+            )
+            outbox_row = connection.execute(
+                """
+                SELECT * FROM rule_selection_callback_outbox
+                WHERE request_id = ?
+                """,
+                (request_id,),
+            ).fetchone()
+            connection.commit()
+            return dict(outbox_row)
+        except (JobDatabaseError, JobIdConflict):
+            connection.rollback()
+            raise
+        except sqlite3.Error as error:
+            connection.rollback()
+            raise JobDatabaseError(
+                "Could not atomically complete the job and create its callback event."
+            ) from error
 
     def mark_failed(
         self,
@@ -370,14 +512,34 @@ class JobStore:
         if row is None:
             raise JobRecordNotFound(request_id)
         record = dict(row)
-        if record.get("batch_id_json") is not None:
-            try:
-                record["batch_id"] = json.loads(record["batch_id_json"])
-            except json.JSONDecodeError as error:
-                raise JobDatabaseError(
-                    "Stored batch ID is not valid JSON."
-                ) from error
+        record["batch_id"] = self._decode_batch_id(record)
         return record
+
+    @staticmethod
+    def _decode_batch_id(record: dict[str, Any]) -> Any:
+        if record.get("batch_id_json") is None:
+            return record["batch_id"]
+        try:
+            return json.loads(record["batch_id_json"])
+        except json.JSONDecodeError as error:
+            raise JobDatabaseError(
+                "Stored batch ID is not valid JSON."
+            ) from error
+
+    def get_callback_event(self, request_id: str) -> dict[str, Any]:
+        try:
+            row = self._connect().execute(
+                """
+                SELECT * FROM rule_selection_callback_outbox
+                WHERE request_id = ?
+                """,
+                (request_id,),
+            ).fetchone()
+        except sqlite3.Error as error:
+            raise JobDatabaseError("Could not read the callback outbox.") from error
+        if row is None:
+            raise JobRecordNotFound(request_id)
+        return dict(row)
 
     def status_payload(self, request_id: str) -> dict[str, Any]:
         record = self.get(request_id)
