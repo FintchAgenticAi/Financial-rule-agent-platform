@@ -278,6 +278,84 @@ placeholder, the dispatcher exits before claiming any outbox events. The
 Compose service uses `restart: unless-stopped`, shares the same SQLite volume,
 and does not expose a network port. No failure callback is sent.
 
+## Phase 6.5 development-only DPM API 02 mock
+
+`devtools/dpm_mock.py` is a separate FastAPI app; it does not add API 02 to the
+production Rule Manager API. It validates the callback contract strictly,
+requires Bearer auth, persists received callbacks in its own SQLite database,
+returns the same provisional response for an identical `request_id` and
+payload, and returns 409 for a conflicting payload. Its local success is
+`202` with `status`, `request_id`, and a message explicitly calling it a
+provisional development-mock acceptance. This response is not confirmation of
+the production DPM response contract.
+
+The `compose.dev.yaml` overlay adds `dpm-mock` on the same Compose network as
+the API and callback dispatcher. The dispatcher and API are configured with
+the exact callback destination
+`http://dpm-mock:8002/api/v1/rule-selection-results`. The mock is published
+only on host loopback at `http://127.0.0.1:8002`; it requires no Tailscale.
+Mock records use a separate persistent `dpm-mock-state` volume, not the Rule
+Manager job database. `devtools/state/` is ignored for native local runs.
+
+Set a temporary development token in the current PowerShell session. This
+does not edit `.env` or put a credential in the repository:
+
+```powershell
+$env:DPM_MOCK_TOKEN = [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
+```
+
+Validate the merged Compose configuration without starting containers:
+
+```powershell
+docker compose -f compose.yaml -f compose.dev.yaml config --quiet
+```
+
+Start just the mock service:
+
+```powershell
+docker compose -f compose.yaml -f compose.dev.yaml up -d --build dpm-mock
+```
+
+For the complete local callback integration stack (no job is submitted by this
+command), start API 01, worker, recovery, dispatcher, and the mock:
+
+```powershell
+docker compose -f compose.yaml -f compose.dev.yaml up -d --build api worker recovery callback-dispatcher dpm-mock
+```
+
+The mock reads `DPM_RULE_SELECTION_CALLBACK_TOKEN`, supplied from
+`DPM_MOCK_TOKEN` by the development Compose overlay. Its database path is
+`DPM_MOCK_DATABASE_PATH` (Compose sets
+`/app/mock-state/received-callbacks.sqlite`). `DPM_MOCK_TIMEOUT_SECONDS`
+defaults to 12 seconds, exceeding the callback client's 10-second request
+timeout.
+
+Check mock health and inspect received callbacks (inspection requires the same
+development Bearer token):
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8002/health"
+Invoke-RestMethod -Uri "http://127.0.0.1:8002/__dev/callbacks" -Headers @{ Authorization = "Bearer $env:DPM_MOCK_TOKEN" }
+```
+
+The authenticated `POST /__dev/failure-mode` endpoint can make the next
+callback(s) return HTTP 500, 429 (with `Retry-After: 1`), or 422, or delay
+acceptance to simulate a timeout. For example:
+
+```powershell
+$mode = @{ mode = "http_500"; count = 1 } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8002/__dev/failure-mode" -Headers @{ Authorization = "Bearer $env:DPM_MOCK_TOKEN" } -ContentType "application/json" -Body $mode
+```
+
+The timeout mode waits 12 seconds by default, then persists and accepts the
+callback. A dispatcher may time out first and retry; the repeated request is
+handled idempotently. Failure-mode settings are in-memory and reset when the
+mock restarts. Stop the local stack without removing either SQLite volume:
+
+```powershell
+docker compose -f compose.yaml -f compose.dev.yaml stop
+```
+
 States exposed by the status endpoint are:
 
 - `pending_enqueue`
