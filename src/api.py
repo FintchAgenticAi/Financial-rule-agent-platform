@@ -3,7 +3,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Protocol
+from typing import Any, Protocol
 
 from fastapi import (
     Depends,
@@ -32,13 +32,13 @@ class RuleSelectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     request_id: str = Field(min_length=1, max_length=128)
-    batch_id: str = Field(min_length=1, max_length=128)
+    batch_id: int = Field(strict=True)
     dataset_id: str = Field(min_length=1, max_length=128)
     r2_bucket: str = Field(min_length=3, max_length=63)
     csv_object_key: str = Field(min_length=1, max_length=_OBJECT_KEY_MAX_LENGTH)
     callback_url: HttpUrl
 
-    @field_validator("request_id", "batch_id", "dataset_id", "r2_bucket", "csv_object_key")
+    @field_validator("request_id", "dataset_id", "r2_bucket", "csv_object_key")
     @classmethod
     def reject_surrounding_whitespace(cls, value: str) -> str:
         if value != value.strip():
@@ -159,7 +159,7 @@ def create_app(job_submitter: JobSubmitter | None = None) -> FastAPI:
     )
     def submit_rule_selection_request(
         request: RuleSelectionRequest,
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         approved_callback = _configured_callback_url()
         if not approved_callback or str(request.callback_url) != approved_callback:
             raise HTTPException(

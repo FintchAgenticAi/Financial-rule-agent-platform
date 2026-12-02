@@ -10,7 +10,7 @@ from src.api import create_app
 CALLBACK_URL = "https://dpm.example.com/api/v1/rule-selection-results"
 PAYLOAD = {
     "request_id": "request-001",
-    "batch_id": "batch-001",
+    "batch_id": 24,
     "dataset_id": "dataset-001",
     "r2_bucket": "financial-rule-platform-dev",
     "csv_object_key": "datasets/ds-001/input.csv",
@@ -103,7 +103,21 @@ class ApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 202)
         self.assertEqual(response.json()["request_id"], "request-001")
+        self.assertEqual(response.json()["batch_id"], 24)
+        self.assertIsInstance(response.json()["batch_id"], int)
         self.assertEqual(len(submitter.requests), 1)
+
+    def test_batch_id_requires_a_strict_json_integer(self) -> None:
+        client = TestClient(create_app(AcceptingSubmitter()))
+
+        for batch_id in ("24", "batch-001", True):
+            with self.subTest(batch_id=batch_id):
+                response = client.post(
+                    "/api/v1/rule-selection-requests",
+                    json={**PAYLOAD, "batch_id": batch_id},
+                    headers={"Authorization": "Bearer test-token"},
+                )
+                self.assertEqual(response.status_code, 422)
 
     def test_authentication_and_callback_are_enforced(self) -> None:
         client = TestClient(create_app(AcceptingSubmitter()))

@@ -21,7 +21,7 @@ class LivePhase5IntegrationTests(unittest.TestCase):
 
         payload = {
             "request_id": os.environ["LIVE_REQUEST_ID"],
-            "batch_id": os.environ["LIVE_BATCH_ID"],
+            "batch_id": int(os.environ["LIVE_BATCH_ID"]),
             "dataset_id": os.environ["LIVE_DATASET_ID"],
             "r2_bucket": os.environ["R2_BUCKET"],
             "csv_object_key": os.environ["LIVE_CSV_OBJECT_KEY"],

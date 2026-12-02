@@ -78,6 +78,7 @@ class JobStore:
                 CREATE TABLE IF NOT EXISTS rule_selection_jobs (
                     request_id TEXT PRIMARY KEY,
                     batch_id TEXT NOT NULL,
+                    batch_id_json TEXT,
                     dataset_id TEXT NOT NULL,
                     r2_bucket TEXT NOT NULL,
                     csv_object_key TEXT NOT NULL,
@@ -100,6 +101,16 @@ class JobStore:
                 )
                 """
             )
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(rule_selection_jobs)"
+                )
+            }
+            if "batch_id_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE rule_selection_jobs ADD COLUMN batch_id_json TEXT"
+                )
             connection.commit()
         except sqlite3.Error as error:
             raise JobDatabaseError("Job database is unavailable.") from error
@@ -131,14 +142,15 @@ class JobStore:
             connection.execute(
                 """
                 INSERT INTO rule_selection_jobs (
-                    request_id, batch_id, dataset_id, r2_bucket, csv_object_key,
-                    callback_url, canonical_payload, status, processing_attempts,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_enqueue', 0, ?, ?)
+                    request_id, batch_id, batch_id_json, dataset_id, r2_bucket,
+                    csv_object_key, callback_url, canonical_payload, status,
+                    processing_attempts, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_enqueue', 0, ?, ?)
                 """,
                 (
                     payload["request_id"],
-                    payload["batch_id"],
+                    str(payload["batch_id"]),
+                    json.dumps(payload["batch_id"], separators=(",", ":")),
                     payload["dataset_id"],
                     payload["r2_bucket"],
                     payload["csv_object_key"],
@@ -358,6 +370,13 @@ class JobStore:
         if row is None:
             raise JobRecordNotFound(request_id)
         record = dict(row)
+        if record.get("batch_id_json") is not None:
+            try:
+                record["batch_id"] = json.loads(record["batch_id_json"])
+            except json.JSONDecodeError as error:
+                raise JobDatabaseError(
+                    "Stored batch ID is not valid JSON."
+                ) from error
         return record
 
     def status_payload(self, request_id: str) -> dict[str, Any]:

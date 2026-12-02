@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +17,7 @@ from src.jobs.submission import DurableJobSubmitter
 CALLBACK_URL = "https://dpm.example.com/api/v1/rule-selection-results"
 PAYLOAD = {
     "request_id": "req-001",
-    "batch_id": "batch-001",
+    "batch_id": 24,
     "dataset_id": "dataset-001",
     "r2_bucket": "financial-rule-platform-dev",
     "csv_object_key": "datasets/dataset-001/input.csv",
@@ -87,12 +88,16 @@ class JobInfrastructureTests(unittest.TestCase):
         self.assertEqual(queue.enqueued, ["req-001"])
         self.assertEqual(self.store.get("req-001")["status"], "queued")
         self.assertEqual(first.json()["status"], "queued")
+        self.assertEqual(first.json()["batch_id"], 24)
+        self.assertIsInstance(first.json()["batch_id"], int)
+        self.assertEqual(self.store.get("req-001")["batch_id"], 24)
+        self.assertEqual(self.store.get("req-001")["batch_id_json"], "24")
 
     def test_conflicting_duplicate_returns_409(self) -> None:
         submitter = DurableJobSubmitter(self.store, FakeQueue())
         submitter.submit(self.request_model())
 
-        conflicting = {**PAYLOAD, "dataset_id": "other-dataset"}
+        conflicting = {**PAYLOAD, "batch_id": 25}
         client = TestClient(create_app(submitter))
         response = client.post(
             "/api/v1/rule-selection-requests",
@@ -147,7 +152,80 @@ class JobInfrastructureTests(unittest.TestCase):
         self.assertEqual(unauthenticated.status_code, 401)
         self.assertEqual(authenticated.status_code, 200)
         self.assertEqual(authenticated.json()["status"], "queued")
+        self.assertEqual(authenticated.json()["batch_id"], 24)
+        self.assertIsInstance(authenticated.json()["batch_id"], int)
         self.assertNotIn("callback_url", authenticated.json())
+
+    def test_old_schema_migrates_without_changing_historical_batch_id(self) -> None:
+        legacy_path = Path(self.directory.name) / "legacy-jobs.db"
+        connection = sqlite3.connect(legacy_path)
+        connection.execute(
+            """
+            CREATE TABLE rule_selection_jobs (
+                request_id TEXT PRIMARY KEY,
+                batch_id TEXT NOT NULL,
+                dataset_id TEXT NOT NULL,
+                r2_bucket TEXT NOT NULL,
+                csv_object_key TEXT NOT NULL,
+                callback_url TEXT NOT NULL,
+                canonical_payload TEXT NOT NULL,
+                status TEXT NOT NULL,
+                processing_attempts INTEGER NOT NULL DEFAULT 0,
+                owner_id TEXT,
+                lease_expires_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                queued_at TEXT,
+                processing_started_at TEXT,
+                completed_at TEXT,
+                failed_at TEXT,
+                error_message TEXT,
+                transformation_json_key TEXT,
+                validation_json_key TEXT,
+                deduplication_json_key TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO rule_selection_jobs (
+                request_id, batch_id, dataset_id, r2_bucket, csv_object_key,
+                callback_url, canonical_payload, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy-req",
+                "batch-legacy",
+                "legacy-dataset",
+                "financial-rule-platform-dev",
+                "datasets/legacy/input.csv",
+                CALLBACK_URL,
+                '{"batch_id":"batch-legacy"}',
+                "completed",
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+        connection.close()
+
+        migrated_store = JobStore(str(legacy_path))
+        try:
+            migrated = migrated_store.get("legacy-req")
+            columns = {
+                row["name"]
+                for row in migrated_store._connect().execute(
+                    "PRAGMA table_info(rule_selection_jobs)"
+                )
+            }
+            self.assertIn("batch_id_json", columns)
+            self.assertEqual(migrated["batch_id"], "batch-legacy")
+            self.assertEqual(
+                migrated_store.status_payload("legacy-req")["batch_id"],
+                "batch-legacy",
+            )
+        finally:
+            migrated_store.close()
 
     def test_recovery_setting_wires_durable_submitter(self) -> None:
         with patch.dict(

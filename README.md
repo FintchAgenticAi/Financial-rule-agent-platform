@@ -178,8 +178,9 @@ uvicorn src.api:app
 
 The POST request requires a Bearer token matching `RULE_MANAGER_API_TOKEN` and
 the fields `request_id`, `batch_id`, `dataset_id`, `r2_bucket`, `csv_object_key`,
-and `callback_url`. The bucket, object key, and callback destination are
-validated. Job submission is intentionally not configured in Phase 4, so
+and `callback_url`. `batch_id` must be a JSON integer; strings and booleans are
+rejected. The bucket, object key, and callback destination are validated.
+Job submission is intentionally not configured in Phase 4, so
 normal POST requests return HTTP 503. Tests or future integrations can inject a
 `JobSubmitter` with `create_app(job_submitter=...)`; only an injected submitter
 can return HTTP 202. The DPM-owned results endpoint is not implemented here.
@@ -220,6 +221,12 @@ Phase 5 uses SQLite for the persistent job ledger and Redis/RQ for durable queue
 delivery. SQLite is suitable for the supported single-instance deployment.
 Multi-instance API or worker deployments should migrate the job store to
 PostgreSQL and use a shared database URL.
+
+API 01 represents `batch_id` as a strict JSON integer. The job store adds a
+nullable `batch_id_json` column and stores the typed JSON scalar there, because
+the original `batch_id` column has SQLite `TEXT` affinity. Existing rows are
+not rewritten: when `batch_id_json` is absent, status responses continue to
+return the historical string value from `batch_id`.
 
 The API transactionally creates a `pending_enqueue` row and commits it before
 attempting Redis enqueue. The RQ job ID is the stable `request_id`, preventing
