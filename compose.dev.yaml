@@ -1,0 +1,80 @@
+services:
+  financial-rule-agent:
+    volumes:
+      - type: bind
+        source: ./src
+        target: /app/src
+        read_only: true
+      - type: bind
+        source: ./rules
+        target: /app/rules
+        read_only: true
+
+  api:
+    environment:
+      RULE_MANAGER_APPROVED_CALLBACK_URL: http://dpm-mock:8002/api/v1/rule-selection-results
+    depends_on:
+      dpm-mock:
+        condition: service_healthy
+
+  callback-dispatcher:
+    environment:
+      RULE_MANAGER_APPROVED_CALLBACK_URL: http://dpm-mock:8002/api/v1/rule-selection-results
+      DPM_RULE_SELECTION_CALLBACK_TOKEN: ${DPM_MOCK_TOKEN:-}
+    depends_on:
+      dpm-mock:
+        condition: service_healthy
+
+  dpm-mock-init:
+    image: alpine:3.20
+    user: "0:0"
+    command:
+      - sh
+      - -c
+      - mkdir -p /mock-state && chown -R 10001:10001 /mock-state && chmod 0750 /mock-state
+    volumes:
+      - dpm-mock-state:/mock-state
+    restart: "no"
+
+  dpm-mock:
+    image: financial-rule-agent:1.0.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - uvicorn
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8002"
+      - devtools.dpm_mock:create_app
+    environment:
+      DPM_RULE_SELECTION_CALLBACK_TOKEN: ${DPM_MOCK_TOKEN:-}
+      DPM_MOCK_DATABASE_PATH: /app/mock-state/received-callbacks.sqlite
+      DPM_MOCK_TIMEOUT_SECONDS: "12"
+    depends_on:
+      dpm-mock-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8002:8002"
+    volumes:
+      - type: bind
+        source: ./devtools
+        target: /app/devtools
+        read_only: true
+      - dpm-mock-state:/app/mock-state
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2).read()
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  dpm-mock-state:
