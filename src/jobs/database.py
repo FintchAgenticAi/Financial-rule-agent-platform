@@ -135,6 +135,7 @@ class JobStore:
                         )
                     ),
                     attempt_count INTEGER NOT NULL DEFAULT 0,
+                    last_attempt_at TEXT,
                     next_attempt_at TEXT,
                     lease_owner TEXT,
                     lease_expires_at TEXT,
@@ -145,6 +146,17 @@ class JobStore:
                 )
                 """
             )
+            callback_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(rule_selection_callback_outbox)"
+                )
+            }
+            if "last_attempt_at" not in callback_columns:
+                connection.execute(
+                    "ALTER TABLE rule_selection_callback_outbox "
+                    "ADD COLUMN last_attempt_at TEXT"
+                )
             connection.execute(
                 """
                 CREATE INDEX IF NOT EXISTS
@@ -540,6 +552,204 @@ class JobStore:
         if row is None:
             raise JobRecordNotFound(request_id)
         return dict(row)
+
+    def claim_callback_event(
+        self,
+        lease_owner: str,
+        lease_seconds: int,
+        max_attempts: int,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        if not lease_owner.strip():
+            raise ValueError("A callback lease token is required.")
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, int)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("Callback lease duration must be positive.")
+        if (
+            isinstance(max_attempts, bool)
+            or not isinstance(max_attempts, int)
+            or max_attempts <= 0
+        ):
+            raise ValueError("Callback maximum attempts must be positive.")
+
+        current_time = now or datetime.now(timezone.utc)
+        if current_time.tzinfo is None:
+            raise ValueError("Callback claim time must include a timezone.")
+        current_time = current_time.astimezone(timezone.utc)
+        now_text = current_time.isoformat(timespec="seconds")
+        expires_text = (
+            current_time + timedelta(seconds=lease_seconds)
+        ).isoformat(timespec="seconds")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                UPDATE rule_selection_callback_outbox
+                SET status = CASE
+                        WHEN attempt_count >= ? THEN 'terminal_failure'
+                        ELSE 'retry_wait'
+                    END,
+                    next_attempt_at = CASE
+                        WHEN attempt_count >= ? THEN NULL
+                        ELSE ?
+                    END,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    last_error = CASE
+                        WHEN attempt_count >= ?
+                            THEN 'Callback delivery lease expired after maximum attempts.'
+                        ELSE 'Callback delivery lease expired; delivery may be repeated.'
+                    END,
+                    updated_at = ?
+                WHERE status = 'in_flight'
+                  AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                """,
+                (
+                    max_attempts,
+                    max_attempts,
+                    now_text,
+                    max_attempts,
+                    now_text,
+                    now_text,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE rule_selection_callback_outbox
+                SET status = 'terminal_failure',
+                    next_attempt_at = NULL,
+                    last_error = 'Callback maximum attempts reached.',
+                    updated_at = ?
+                WHERE status IN ('pending', 'retry_wait')
+                  AND attempt_count >= ?
+                """,
+                (now_text, max_attempts),
+            )
+            row = connection.execute(
+                """
+                SELECT request_id
+                FROM rule_selection_callback_outbox
+                WHERE status IN ('pending', 'retry_wait')
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                ORDER BY COALESCE(next_attempt_at, created_at), created_at
+                LIMIT 1
+                """,
+                (now_text,),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                return None
+
+            request_id = row["request_id"]
+            cursor = connection.execute(
+                """
+                UPDATE rule_selection_callback_outbox
+                SET status = 'in_flight',
+                    attempt_count = attempt_count + 1,
+                    last_attempt_at = ?,
+                    next_attempt_at = NULL,
+                    lease_owner = ?,
+                    lease_expires_at = ?,
+                    updated_at = ?
+                WHERE request_id = ?
+                  AND status IN ('pending', 'retry_wait')
+                  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                """,
+                (
+                    now_text,
+                    lease_owner,
+                    expires_text,
+                    now_text,
+                    request_id,
+                    now_text,
+                ),
+            )
+            if cursor.rowcount != 1:
+                connection.commit()
+                return None
+            claimed = connection.execute(
+                """
+                SELECT * FROM rule_selection_callback_outbox
+                WHERE request_id = ?
+                """,
+                (request_id,),
+            ).fetchone()
+            connection.commit()
+            return dict(claimed)
+        except sqlite3.Error as error:
+            connection.rollback()
+            raise JobDatabaseError("Could not claim a callback event.") from error
+
+    def finish_callback_attempt(
+        self,
+        request_id: str,
+        lease_owner: str,
+        status: str,
+        *,
+        next_attempt_at: datetime | None = None,
+        last_error: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        if status not in {"retry_wait", "delivered", "terminal_failure"}:
+            raise ValueError("Invalid callback completion status.")
+        if not lease_owner.strip():
+            raise ValueError("A callback lease token is required.")
+        if status == "retry_wait" and next_attempt_at is None:
+            raise ValueError("Retry status requires a next-attempt timestamp.")
+
+        current_time = now or datetime.now(timezone.utc)
+        if current_time.tzinfo is None:
+            raise ValueError("Callback completion time must include a timezone.")
+        current_time_text = current_time.astimezone(timezone.utc).isoformat(
+            timespec="seconds"
+        )
+        next_attempt_text = None
+        if next_attempt_at is not None:
+            if next_attempt_at.tzinfo is None:
+                raise ValueError(
+                    "Callback next-attempt time must include a timezone."
+                )
+            next_attempt_text = next_attempt_at.astimezone(timezone.utc).isoformat(
+                timespec="seconds"
+            )
+
+        connection = self._connect()
+        try:
+            cursor = connection.execute(
+                """
+                UPDATE rule_selection_callback_outbox
+                SET status = ?,
+                    next_attempt_at = ?,
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    delivered_at = ?,
+                    last_error = ?,
+                    updated_at = ?
+                WHERE request_id = ?
+                  AND status = 'in_flight'
+                  AND lease_owner = ?
+                """,
+                (
+                    status,
+                    next_attempt_text,
+                    current_time_text if status == "delivered" else None,
+                    last_error[:500] if last_error else None,
+                    current_time_text,
+                    request_id,
+                    lease_owner,
+                ),
+            )
+            connection.commit()
+            return cursor.rowcount == 1
+        except sqlite3.Error as error:
+            connection.rollback()
+            raise JobDatabaseError(
+                "Could not update callback delivery state."
+            ) from error
 
     def status_payload(self, request_id: str) -> dict[str, Any]:
         record = self.get(request_id)

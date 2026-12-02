@@ -108,6 +108,23 @@ services:
       - job-state:/app/job-state
     restart: unless-stopped
 
+  callback-dispatcher:
+    image: financial-rule-agent:1.0.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "src.jobs.callback_dispatcher"]
+    env_file:
+      - .env
+    environment:
+      JOB_DATABASE_PATH: /app/job-state/jobs.db
+    depends_on:
+      job-init:
+        condition: service_completed_successfully
+    volumes:
+      - job-state:/app/job-state
+    restart: unless-stopped
+
 volumes:
   redis-data:
   job-state:

@@ -242,6 +242,72 @@ class JobInfrastructureTests(unittest.TestCase):
         finally:
             migrated_store.close()
 
+    def test_legacy_callback_outbox_migration_preserves_rows_and_is_repeatable(
+        self,
+    ) -> None:
+        legacy_path = Path(self.directory.name) / "legacy-outbox.db"
+        connection = sqlite3.connect(legacy_path)
+        connection.execute(
+            """
+            CREATE TABLE rule_selection_callback_outbox (
+                request_id TEXT PRIMARY KEY,
+                destination_url TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT,
+                lease_owner TEXT,
+                lease_expires_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                delivered_at TEXT,
+                last_error TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO rule_selection_callback_outbox (
+                request_id, destination_url, payload_json, status,
+                attempt_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy-callback",
+                CALLBACK_URL,
+                "{}",
+                "pending",
+                0,
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+        connection.commit()
+        connection.close()
+
+        migrated_store = JobStore(str(legacy_path))
+        try:
+            columns = {
+                row["name"]
+                for row in migrated_store._connect().execute(
+                    "PRAGMA table_info(rule_selection_callback_outbox)"
+                )
+            }
+            event = migrated_store.get_callback_event("legacy-callback")
+            self.assertIn("last_attempt_at", columns)
+            self.assertEqual(event["status"], "pending")
+            self.assertIsNone(event["last_attempt_at"])
+        finally:
+            migrated_store.close()
+
+        repeated_store = JobStore(str(legacy_path))
+        try:
+            event = repeated_store.get_callback_event("legacy-callback")
+            self.assertEqual(event["status"], "pending")
+            self.assertIsNone(event["last_attempt_at"])
+        finally:
+            repeated_store.close()
+
     @staticmethod
     def successful_result() -> dict:
         return {
@@ -291,6 +357,19 @@ class JobInfrastructureTests(unittest.TestCase):
         self.assertIn("JOB_DATABASE_PATH: /app/job-state/jobs.db", compose)
         self.assertIn("REDIS_URL: redis://redis:6379/0", compose)
         self.assertIn("OLLAMA_BASE_URL: http://host.docker.internal:11434", compose)
+
+    def test_compose_callback_dispatcher_uses_shared_job_state_volume(self) -> None:
+        compose_path = Path(__file__).resolve().parents[1] / "compose.yaml"
+        compose = compose_path.read_text(encoding="utf-8")
+
+        self.assertIn("callback-dispatcher:", compose)
+        self.assertIn(
+            'command: ["python", "-m", "src.jobs.callback_dispatcher"]',
+            compose,
+        )
+        self.assertIn("JOB_DATABASE_PATH: /app/job-state/jobs.db", compose)
+        self.assertIn("- job-state:/app/job-state", compose)
+        self.assertIn("restart: unless-stopped", compose)
 
     def test_execution_ownership_prevents_concurrency(self) -> None:
         submitter = DurableJobSubmitter(self.store, FakeQueue())

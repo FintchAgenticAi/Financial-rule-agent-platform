@@ -236,8 +236,47 @@ durably accepted, not that LangGraph processing has started. `/ready` reports
 database, Redis, and recovery availability. No DPM callback is sent in this
 phase. Phase 6.2 adds a SQLite outbox row atomically with successful job
 completion, but does not send callbacks; delivery and retry handling are not
-implemented yet. Existing completed jobs are not retroactively added to the
-outbox.
+part of job processing and are handled by the separate dispatcher described
+below. Existing completed jobs are not retroactively added to the outbox.
+
+The Phase 6.3 `DPMCallbackClient` sends an authenticated POST only when the
+outbox destination exactly matches `RULE_MANAGER_APPROVED_CALLBACK_URL`. It
+reads the Bearer token from `DPM_RULE_SELECTION_CALLBACK_TOKEN`, validates the
+success payload, applies bounded HTTP timeouts, and returns a classified result
+without retrying or logging response bodies. Configure the approved URL to a
+local mock DPM endpoint for local testing or to the real DPM endpoint for
+deployment. The DPM success HTTP status/body is not confirmed, so 2xx is
+currently treated as provisional success and must be verified before live use.
+
+The separate `callback-dispatcher` Compose service shares the persistent
+`job-state` volume with the API, worker, and recovery service. It claims due
+outbox records using SQLite transactions and expiring leases, then sends HTTP
+requests outside the transaction. A fresh lease token fences stale attempts;
+each claim increments `attempt_count` and records `last_attempt_at`. If a
+process exits while sending, the event is eligible for recovery after its
+lease expires. This is at-least-once delivery: DPM must treat `request_id` as
+an idempotency key because it may accept a callback whose response is lost.
+Callback retries do not rerun LangGraph or R2 processing and do not change a
+completed job's status.
+
+Configure these non-secret dispatcher settings in `.env`:
+
+- `CALLBACK_DISPATCH_INTERVAL_SECONDS` (default 5)
+- `CALLBACK_DISPATCH_LEASE_SECONDS` (default 30; minimum 15)
+- `CALLBACK_MAX_ATTEMPTS` (default 10; exhausted deliveries become
+  `terminal_failure`)
+- `CALLBACK_RETRY_BASE_SECONDS` (default 5)
+- `CALLBACK_RETRY_MAX_DELAY_SECONDS` (default 900)
+- `CALLBACK_DISPATCH_BATCH_SIZE` (default 20)
+
+Retryable network and HTTP failures use capped exponential backoff with full
+jitter. A valid `Retry-After` header is honored up to the configured delay cap.
+HTTP 400/422, 401/403, invalid payloads, and unapproved destinations become
+`terminal_failure` for manual review; they are not retried with unchanged
+configuration. If the approved URL or Bearer token is missing or still a
+placeholder, the dispatcher exits before claiming any outbox events. The
+Compose service uses `restart: unless-stopped`, shares the same SQLite volume,
+and does not expose a network port. No failure callback is sent.
 
 States exposed by the status endpoint are:
 
